@@ -1,3 +1,7 @@
+#include <errno.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <wchar.h>
@@ -89,3 +93,54 @@ size_t __wrap_IO_file_xsputn(FILE *f, const void *buf, size_t n)
 }
 
 #endif
+
+/* bionic's vswprintf() (OpenBSD's) formats through fputwc(), which converts each wide character with wcrtomb():
+ * a character that is no Unicode scalar value (above 0x10ffff, or a surrogate) is an encoding error (EILSEQ), and
+ * then nothing is written to s. glibc copies such characters as they are. Apps built with -fshort-wchar (Microsoft
+ * Office: 2-byte L"%d") hand swprintf() a format whose characters are pairs of UTF-16 units; on Android the call
+ * fails without writing, with glibc it writes n 4-byte characters into a buffer of n 2-byte ones. */
+static int bionic_wide_valid(const wchar_t *s, size_t len)
+{
+	for (size_t i = 0; i < len; i++)
+		if ((uint32_t)s[i] > 0x10ffff || ((uint32_t)s[i] >= 0xd800 && (uint32_t)s[i] <= 0xdfff))
+			return 0;
+	return 1;
+}
+
+int bionic_vswprintf(wchar_t *restrict s, size_t n, const wchar_t *restrict fmt, va_list ap)
+{
+	if (n == 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (n > SIZE_MAX / sizeof(wchar_t)) {
+		errno = EOVERFLOW;
+		return -1;
+	}
+	wchar_t *tmp = malloc(n * sizeof(wchar_t));
+	if (!tmp)
+		return -1;
+	int ret = vswprintf(tmp, n, fmt, ap);
+	int saved_errno = errno;
+	size_t len = ret >= 0 ? (size_t)ret : wcsnlen(tmp, n - 1);
+	if (!bionic_wide_valid(tmp, len)) {
+		free(tmp);
+		errno = EILSEQ;
+		return -1;
+	}
+	memcpy(s, tmp, len * sizeof(wchar_t));
+	s[len] = L'\0';
+	free(tmp);
+	if (ret < 0)
+		errno = saved_errno == EILSEQ ? EILSEQ : EOVERFLOW;
+	return ret;
+}
+
+int bionic_swprintf(wchar_t *restrict s, size_t n, const wchar_t *restrict fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	int ret = bionic_vswprintf(s, n, fmt, ap);
+	va_end(ap);
+	return ret;
+}
