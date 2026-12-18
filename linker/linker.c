@@ -1171,7 +1171,7 @@ apkenv_load_segments(int fd, void *header, soinfo *si)
 	unsigned char *pbase;
 	unsigned char *extra_base;
 	size_t extra_len;
-	size_t total_sz = 0;
+	size_t mapped_end = 0;
 
 	si->wrprotect_start = 0xffffffff;
 	si->wrprotect_end = 0;
@@ -1284,7 +1284,10 @@ apkenv_load_segments(int fd, void *header, soinfo *si)
 			      "(0x%016lx). p_vaddr=0x%016lx p_offset=0x%016lx\n",
 			      apkenv_pid, si->name,
 			      (uint64_t)pbase, len, phdr->p_vaddr, phdr->p_offset);
-			total_sz += len;
+			/* segments may share a page (one ends and the next begins in it), so their page-rounded lengths
+			 * add up to more than the region: what has to fit is where the last one ends */
+			if ((intptr_t)pbase + len - base > mapped_end)
+				mapped_end = (intptr_t)pbase + len - base;
 			/* Make the section writable just in case we'll have to write to
 			 * it during relocation (i.e. text segment). However, we will
 			 * remember what range of addresses should be write protected.
@@ -1326,10 +1329,10 @@ apkenv_load_segments(int fd, void *header, soinfo *si)
 	}
 
 	/* Sanity check */
-	if (total_sz > si->size) {
-		DL_ERR("%5d - Total length (0x%016lx) of mapped segments from '%s' is "
-		       "greater than what was allocated (0x%016lx). THIS IS BAD!",
-		       apkenv_pid, total_sz, si->name, si->size);
+	if (mapped_end > si->size) {
+		DL_ERR("%5d - Mapped segments from '%s' end at 0x%016lx, "
+		       "beyond what was allocated (0x%016lx). THIS IS BAD!",
+		       apkenv_pid, si->name, mapped_end, si->size);
 		goto fail;
 	}
 
