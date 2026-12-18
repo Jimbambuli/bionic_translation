@@ -53,6 +53,7 @@
 
 #include <sys/mman.h>
 #include <sys/param.h>
+#include <sys/auxv.h>
 
 #include <libgen.h>
 /* we need to link against libunwind anyway, might as well use it */
@@ -117,13 +118,21 @@
  * - cleaner error reporting
  * - after linking, set as much stuff as possible to READONLY
  *   and NOEXEC
- * - linker hardcodes PAGE_SIZE and PAGE_MASK because the kernel
- *   headers provide versions that are negative...
+ * - PAGE_SIZE and PAGE_MASK are the page size of the running kernel
+ *   (linker.h), not the kernel headers' constants
  * - allocate space for soinfo structs dynamically instead of
  *   having a hard limit (64)
  */
 
 static int apkenv_link_image(soinfo *si, unsigned wr_offset);
+
+size_t apkenv_page_size(void)
+{
+	static size_t page_size;
+	if (!page_size)
+		page_size = getauxval(AT_PAGESZ);
+	return page_size;
+}
 
 static int apkenv_socount = 0;
 static soinfo apkenv_sopool[SO_MAX];
@@ -998,6 +1007,104 @@ apkenv_verify_elf_object(void *base, const char *name)
 	return 0;
 }
 
+/* 16 KiB app compat mode (bionic linker_phdr.cpp and linker_phdr_16kib_compat.cpp, Android 16).
+ *
+ * A library whose segments are aligned to less than the page size (p_align 4096, built for 4 KiB
+ * pages) cannot be mapped from its file on a kernel with larger pages, e.g. the 16 KiB of aarch64
+ * kernels such as Asahi Linux's. bionic loads such a library in compat mode: the segments are read
+ * into an anonymous mapping that is read-write until the library is linked; then the code (with
+ * the RELRO data, if it directly follows the code) becomes read-only and executable. The load bias
+ * is shifted so that this boundary falls on a page boundary; if code and data are interleaved,
+ * everything stays read-write-executable. Android 16 enables the mode for apps whose libraries are
+ * not aligned to 16 KiB; ATL uses it for every such library. */
+
+/* CheckProgramHeaderAlignment() and FixMinAlignFor16KiB(): the smallest alignment of the PT_LOAD
+ * segments, and of the end of RELRO if it lies inside a larger first data segment. */
+static size_t apkenv_min_load_align(const ElfW(Ehdr) *ehdr)
+{
+	const ElfW(Phdr) *phdr_table = (const ElfW(Phdr) *)((const unsigned char *)ehdr + ehdr->e_phoff);
+	const ElfW(Phdr) *relro = NULL;
+	size_t min_align = PAGE_SIZE;
+	int relro_count = 0;
+
+	for (int i = 0; i < ehdr->e_phnum; i++) {
+		const ElfW(Phdr) *phdr = &phdr_table[i];
+		if (phdr->p_type == PT_GNU_RELRO) {
+			relro = phdr;
+			relro_count++;
+		}
+		if (phdr->p_type != PT_LOAD || !powerof2(phdr->p_align))
+			continue;
+		if (phdr->p_align > 1 && phdr->p_align < min_align)
+			min_align = phdr->p_align;
+	}
+	if (relro_count != 1)
+		return min_align;
+	for (int i = 0; i < ehdr->e_phnum; i++) {
+		const ElfW(Phdr) *phdr = &phdr_table[i];
+		if (phdr->p_type != PT_LOAD || phdr->p_vaddr != relro->p_vaddr)
+			continue;
+		if (phdr->p_memsz <= relro->p_memsz)
+			break;
+		ElfW(Addr) relro_end = relro->p_vaddr + relro->p_memsz;
+		size_t relro_align = relro_end & -relro_end;
+		if (relro_align >= COMPAT_PAGE_SIZE && relro_align < min_align)
+			min_align = relro_align;
+		break;
+	}
+	return min_align;
+}
+
+static bool apkenv_needs_16kib_compat(const ElfW(Ehdr) *ehdr)
+{
+	return PAGE_SIZE > COMPAT_PAGE_SIZE && apkenv_min_load_align(ehdr) < PAGE_SIZE;
+}
+
+/* IsEligibleForRXRWAppCompat(): the address (in the library's layout) where the read-write part
+ * begins: the end of RELRO if RELRO is the start of the first RW segment, else the start of that
+ * segment. False if there is more than one RELRO, the RW segments are not adjacent or RX segments
+ * come after RW ones: then the library stays RWX. */
+static bool apkenv_compat_rx_rw_boundary(const ElfW(Phdr) *phdr_table, int phnum, ElfW(Addr) *vaddr)
+{
+	const ElfW(Phdr) *relro = NULL, *last_rx = NULL, *last_rw = NULL, *first_rw = NULL;
+
+	for (int i = 0; i < phnum; i++) {
+		if (phdr_table[i].p_type != PT_GNU_RELRO)
+			continue;
+		if (relro)
+			return false;
+		relro = &phdr_table[i];
+	}
+	for (int i = 0; i < phnum; i++) {
+		const ElfW(Phdr) *curr = &phdr_table[i];
+		const ElfW(Phdr) *prev = i > 0 ? &phdr_table[i - 1] : NULL;
+		if (curr->p_type != PT_LOAD)
+			continue;
+		if ((curr->p_flags & (PF_R | PF_W)) == (PF_R | PF_W)) {
+			if (!first_rw)
+				first_rw = curr;
+			if (last_rw && last_rw != prev)
+				return false;
+			last_rw = curr;
+		} else if ((curr->p_flags & (PF_R | PF_X)) == (PF_R | PF_X)) {
+			if (!last_rx || last_rx > last_rw)
+				last_rx = curr;
+			else
+				return false;
+		}
+	}
+	if (!first_rw)
+		return false;
+	if (!relro) {
+		*vaddr = first_rw->p_vaddr & ~(ElfW(Addr))(COMPAT_PAGE_SIZE - 1);
+		return true;
+	}
+	if (first_rw->p_vaddr != relro->p_vaddr)
+		return false;
+	*vaddr = (relro->p_vaddr + relro->p_memsz + COMPAT_PAGE_SIZE - 1) & ~(ElfW(Addr))(COMPAT_PAGE_SIZE - 1);
+	return true;
+}
+
 /* apkenv_get_lib_extents
  *      Retrieves the base (*base) address where the ELF object should be
  *      mapped and its overall memory size (*total_sz).
@@ -1071,6 +1178,9 @@ apkenv_get_lib_extents(int fd, const char *name, void *__hdr, size_t *total_sz)
 	max_vaddr = (max_vaddr + PAGE_SIZE - 1) & ~PAGE_MASK;
 
 	*total_sz = (max_vaddr - min_vaddr);
+	/* ReserveAddressSpace(): room to move the code/data boundary onto a page boundary */
+	if (apkenv_needs_16kib_compat(ehdr))
+		*total_sz += PAGE_SIZE;
 	return (intptr_t)req_base;
 }
 
@@ -1176,12 +1286,43 @@ apkenv_load_segments(int fd, void *header, soinfo *si)
 	si->wrprotect_start = 0xffffffff;
 	si->wrprotect_end = 0;
 
+	bool compat = apkenv_needs_16kib_compat(ehdr);
+	if (compat) {
+		/* Setup16KiBAppCompat(), ReserveAddressSpace(): the reservation is read-write, the
+		 * segments are read into it (CompatMapSegment()); .bss is already zero. */
+		ElfW(Addr) rx_rw_boundary;
+		si->flags |= FLAG_16K_COMPAT;
+		if (apkenv_compat_rx_rw_boundary(phdr, ehdr->e_phnum, &rx_rw_boundary)) {
+			base += (PAGE_SIZE - (rx_rw_boundary & PAGE_MASK)) & PAGE_MASK;
+			si->base = base;
+		} else {
+			si->flags |= FLAG_16K_COMPAT_RWX;
+			WARN("%5d \"%s\": RX|RW compat loading failed, falling back to RWX compat\n",
+			     apkenv_pid, si->name);
+		}
+		if (mprotect((void *)(si->base & ~PAGE_MASK), si->size, PROT_READ | PROT_WRITE) < 0) {
+			DL_ERR("%5d \"%s\": compat loading: mprotect failed: %s", apkenv_pid, si->name, strerror(errno));
+			goto fail;
+		}
+	}
+
 	TRACE("[ %5d - Begin loading segments for '%s' @ 0x%016lx ]\n",
 	      apkenv_pid, si->name, (intptr_t)si->base);
 	/* Now go through all the PT_LOAD segments and map them into memory
 	 * at the appropriate locations. */
 	for (cnt = 0; cnt < ehdr->e_phnum; ++cnt, ++phdr) {
-		if (phdr->p_type == PT_LOAD) {
+		if (phdr->p_type == PT_LOAD && compat) {
+			DEBUG_DUMP_PHDR(phdr, "PT_LOAD", apkenv_pid);
+			ElfW(Addr) offset = phdr->p_offset & ~(ElfW(Addr))(COMPAT_PAGE_SIZE - 1);
+			len = phdr->p_offset + phdr->p_filesz - offset;
+			tmp = base + (phdr->p_vaddr & ~(ElfW(Addr))(COMPAT_PAGE_SIZE - 1));
+			if (len != 0 && pread(fd, (void *)tmp, len, offset) != (ssize_t)len) {
+				DL_ERR("%5d Compat loading: \"%s\" failed to read LOAD segment %d: %s",
+				       apkenv_pid, si->name, cnt, strerror(errno));
+				goto fail;
+			}
+			total_sz += phdr->p_memsz;
+		} else if (phdr->p_type == PT_LOAD) {
 			DEBUG_DUMP_PHDR(phdr, "PT_LOAD", apkenv_pid);
 			/* we want to map in the segment on a page boundary */
 			tmp = base + (phdr->p_vaddr & (~PAGE_MASK));
@@ -1345,7 +1486,7 @@ fail:
 	 * been mapped in from the file before we failed. The kernel will unmap
 	 * all the pages in the range, irrespective of how they got there.
 	 */
-	munmap((void *)si->base, si->size);
+	munmap((void *)(si->base & ~PAGE_MASK), si->size);
 	si->flags |= FLAG_ERROR;
 	return -1;
 }
@@ -1530,7 +1671,7 @@ apkenv_init_library(soinfo *si)
 		/* We failed to link.  However, we can only restore libbase
 		** if no additional libraries have moved it since we updated it.
 		*/
-		munmap((void *)si->base, si->size);
+		munmap((void *)(si->base & ~PAGE_MASK), si->size);
 		return NULL;
 	}
 
@@ -1618,7 +1759,15 @@ unsigned int apkenv_unload_library(soinfo *si)
 		 * Make sure that we undo the PT_GNU_RELRO protections we added
 		 * in apkenv_link_image. This is needed to undo the DT_NEEDED hack below.
 		 */
-		if ((si->gnu_relro_start != 0) && (si->gnu_relro_len != 0)) {
+		if ((si->flags & FLAG_16K_COMPAT) && (si->gnu_relro_start != 0) && (si->gnu_relro_len != 0)) {
+			/* compat mode: RELRO lies in the read-only executable part (see apkenv_link_image()) */
+			ElfW(Addr) start = (si->gnu_relro_start & ~PAGE_MASK);
+			size_t len = (si->gnu_relro_start - start) + si->gnu_relro_len;
+			if (mprotect((void *)start, len, PROT_READ | PROT_WRITE | PROT_EXEC) < 0)
+				DL_ERR("%5d %s: could not undo GNU_RELRO protections. "
+				       "Expect a crash soon. errno=%d (%s)",
+				       apkenv_pid, si->name, errno, strerror(errno));
+		} else if ((si->gnu_relro_start != 0) && (si->gnu_relro_len != 0)) {
 			ElfW(Addr) start = (si->gnu_relro_start & ~PAGE_MASK);
 			size_t len = (si->gnu_relro_start - start) + si->gnu_relro_len;
 			if (mprotect((void *)start, len, PROT_READ | PROT_WRITE) < 0)
@@ -1646,7 +1795,7 @@ unsigned int apkenv_unload_library(soinfo *si)
 			}
 		}
 
-		munmap((char *)si->base, si->size);
+		munmap((void *)(si->base & ~PAGE_MASK), si->size);
 		apkenv_notify_gdb_of_unload(si);
 		apkenv_free_info(si);
 		si->refcount = 0;
@@ -1680,14 +1829,15 @@ unsigned int apkenv_unload_library(soinfo *si)
 // return NULL, and you can't really call any external functions when FUNC_ADJ_VAR is NULL,
 // so this should be avoided (also, is the section even executable?)
 // NOTE: `;#` serves as a hack to comment out section parameters which would otherwise cause a conflict
-// NOTE: alignment to PAGE_SIZE is used to fix an issue where aarch64 used `adrp` and gets an incorrect address in the new location
+// NOTE: alignment to 4 KiB is used to fix an issue where aarch64 used `adrp` and gets an incorrect address in the new location:
+// adrp works on 4 KiB pages whatever the kernel's page size, and the copies (mmap()) are aligned to at least that
 
 #define FUNC_ADJ_VAR(func_name) (func_name##_adj_data)
 
 #define COPYABLE_FUNC(func_name)                                                                                                                                                            \
 	extern const char __start_##func_name##_section;                                                                                                                                    \
 	extern const char __stop_##func_name##_section;                                                                                                                                     \
-	static void *func_name##_adj_data __attribute__((no_reorder)) __attribute__((section(#func_name "_section,\"a\";##"))) __attribute__((__used__)) __attribute__((aligned(PAGE_SIZE))) = NULL; \
+	static void *func_name##_adj_data __attribute__((no_reorder)) __attribute__((section(#func_name "_section,\"a\";##"))) __attribute__((__used__)) __attribute__((aligned(4096))) = NULL; \
 	void __attribute__((no_reorder)) __attribute__((section(#func_name "_section,\"a\";#"))) __attribute__((__used__)) __attribute__((optimize("O0"))) __attribute__((no_stack_protector)) func_name(void)
 
 void *alloc_executable_memory(size_t size)
@@ -3029,7 +3179,7 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
 	 * (apkenv_load_segments() made them writable for the relocations). The wrprotect_ range is kept in uint32_t
 	 * (soinfo layout) and never held a 64-bit address, so the code of every library stayed writable
 	 * (rwxp in /proc/self/maps). */
-	for (size_t i = 0; i < si->phnum; i++) {
+	for (size_t i = 0; i < si->phnum && !(si->flags & FLAG_16K_COMPAT); i++) {
 		ElfW(Phdr) *phdr = &si->phdr[i];
 		if (phdr->p_type != PT_LOAD || (phdr->p_flags & PF_W))
 			continue;
@@ -3039,7 +3189,25 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
 	}
 #endif
 
-	if (si->gnu_relro_start != 0 && si->gnu_relro_len != 0) {
+	/* 16 KiB app compat mode (protect_16kib_app_compat_code()): the code and RELRO up to the
+	 * read-write boundary (moved onto a page boundary when loading) become read-only and
+	 * executable; or the whole library read-write-executable. RELRO is not protected on its own. */
+	if (si->flags & FLAG_16K_COMPAT) {
+		ElfW(Addr) start = si->base & ~PAGE_MASK;
+		ElfW(Addr) rx_rw_boundary;
+		size_t size = si->size;
+		int prot = PROT_READ | PROT_WRITE | PROT_EXEC;
+		if (!(si->flags & FLAG_16K_COMPAT_RWX) &&
+		    apkenv_compat_rx_rw_boundary(si->phdr, si->phnum, &rx_rw_boundary)) {
+			size = si->base + rx_rw_boundary - start;
+			prot = PROT_READ | PROT_EXEC;
+		}
+		if (mprotect((void *)start, size, prot) < 0) {
+			DL_ERR("%5d failed to set execute permission for compat loaded library '%s': %s",
+			       apkenv_pid, si->name, strerror(errno));
+			goto fail;
+		}
+	} else if (si->gnu_relro_start != 0 && si->gnu_relro_len != 0) {
 		ElfW(Addr) start = (si->gnu_relro_start & ~PAGE_MASK);
 		size_t len = (si->gnu_relro_start - start) + si->gnu_relro_len;
 		if (mprotect((void *)(intptr_t)start, len, PROT_READ) < 0) {

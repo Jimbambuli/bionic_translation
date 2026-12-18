@@ -44,10 +44,17 @@
 #define USE_RELA
 #endif
 
+/* The page size of the running kernel (bionic: page_size()): 4 KiB, or 16 KiB on aarch64 kernels
+ * such as Asahi Linux's. */
+size_t apkenv_page_size(void);
 #undef PAGE_MASK
 #undef PAGE_SIZE
-#define PAGE_SIZE 4096
-#define PAGE_MASK 4095
+#define PAGE_SIZE apkenv_page_size()
+#define PAGE_MASK (PAGE_SIZE - 1)
+
+/* Libraries built for 4 KiB pages load on a kernel with larger pages in bionic's 16 KiB app
+ * compat mode (linker_phdr_16kib_compat.cpp, kCompatPageSize). */
+#define COMPAT_PAGE_SIZE 4096
 
 #ifndef R_AARCH64_TLS_TPREL64
 #define R_AARCH64_TLS_TPREL64 1030
@@ -141,6 +148,8 @@ typedef struct soinfo soinfo;
 #define FLAG_EXE	0x00000004 // The main executable
 #define FLAG_LINKER	0x00000010 // The linker itself
 #define FLAG_GNU_HASH   0x00000040 // uses gnu hash
+#define FLAG_16K_COMPAT 0x00000080 // loaded in 16 KiB app compat mode (p_align below the page size)
+#define FLAG_16K_COMPAT_RWX 0x00000100 // ... and its code and data could not be separated: RWX
 
 #define SOINFO_NAME_LEN 512
 
