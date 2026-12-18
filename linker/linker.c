@@ -85,9 +85,10 @@
 #define ALLOW_SYMBOLS_FROM_MAIN 1
 #define SO_MAX 128
 
-/* Assume average path length of 64 and max 8 paths */
-#define LDPATH_BUFSIZE	  512
-#define LDPATH_MAX	  8
+/* the app's lib dir and data dirs, "<apk>!/lib/<abi>" of the APK and each split APK (LoadedApk.makePaths()), the
+ * lib dirs of other packages whose code the app loads */
+#define LDPATH_BUFSIZE	  8192
+#define LDPATH_MAX	  64
 
 #define LDPRELOAD_BUFSIZE 512
 #define LDPRELOAD_MAX	  8
@@ -843,22 +844,164 @@ int apkenv_add_sopath(const char *path)
 	return -1;
 }
 
-static int apkenv__open_lib(const char *name)
+/* bionic's kZipFileSeparator: "<zip file>!/<entry>" names a library stored in a zip file (an APK) */
+#define ZIP_FILE_SEPARATOR "!/"
+
+static uint32_t apkenv_le16(const uint8_t *p)
 {
-	int fd;
-	struct stat filestat;
-
-	TRACE("[ %5d apkenv__open_lib called with %s ]\n", apkenv_pid, name);
-
-	if ((stat(name, &filestat) >= 0) && S_ISREG(filestat.st_mode)) {
-		if ((fd = open(name, O_RDONLY)) >= 0)
-			return fd;
-	}
-
-	return -1;
+	return p[0] | (uint32_t)p[1] << 8;
 }
 
-static int apkenv_open_library(const char *name, char *fullpath)
+static uint32_t apkenv_le32(const uint8_t *p)
+{
+	return apkenv_le16(p) | apkenv_le16(p + 2) << 16;
+}
+
+/* libziparchive's OpenArchiveFd() and FindEntry(): the entry @entry_name in the central directory of the zip
+ * file @fd, its compression method, and the offset and size of its data. Zip64 archives are not read. */
+static int apkenv_zip_find_entry(int fd, const char *entry_name, uint32_t *method, off_t *offset, off_t *size)
+{
+	enum { EOCD_LEN = 22, CDE_LEN = 46, LFH_LEN = 30, MAX_COMMENT_LEN = 0xffff };
+	struct stat st;
+	uint8_t *tail = NULL, *cd = NULL;
+	int ret = -1;
+
+	if (fstat(fd, &st) < 0 || st.st_size < EOCD_LEN)
+		return -1;
+	/* the end of central directory record ends the file, followed only by the archive comment */
+	off_t tail_len = MIN(st.st_size, (off_t)EOCD_LEN + MAX_COMMENT_LEN);
+	if (!(tail = malloc(tail_len)) || pread(fd, tail, tail_len, st.st_size - tail_len) != tail_len)
+		goto out;
+	const uint8_t *eocd = NULL;
+	for (off_t i = tail_len - EOCD_LEN; i >= 0; i--) {
+		if (apkenv_le32(tail + i) == 0x06054b50) {
+			eocd = tail + i;
+			break;
+		}
+	}
+	if (!eocd)
+		goto out;
+	uint32_t entries = apkenv_le16(eocd + 10);
+	uint32_t cd_size = apkenv_le32(eocd + 12);
+	uint32_t cd_offset = apkenv_le32(eocd + 16);
+	if (entries == 0xffff || cd_size == 0xffffffff || cd_offset == 0xffffffff) {
+		WARN("zip64 archive not supported: entry '%s'\n", entry_name);
+		goto out;
+	}
+	if ((off_t)cd_offset + cd_size > st.st_size)
+		goto out;
+	if (!(cd = malloc(cd_size ? cd_size : 1)) || pread(fd, cd, cd_size, cd_offset) != (ssize_t)cd_size)
+		goto out;
+
+	size_t name_len = strlen(entry_name);
+	const uint8_t *p = cd, *end = cd + cd_size;
+	for (uint32_t i = 0; i < entries && p + CDE_LEN <= end && apkenv_le32(p) == 0x02014b50; i++) {
+		uint32_t file_name_len = apkenv_le16(p + 28);
+		const uint8_t *next = p + CDE_LEN + file_name_len + apkenv_le16(p + 30) + apkenv_le16(p + 32);
+		if (next > end)
+			break;
+		if (file_name_len == name_len && !memcmp(p + CDE_LEN, entry_name, name_len)) {
+			/* the data follows the local file header, whose name and extra field may differ in length */
+			uint8_t lfh[LFH_LEN];
+			off_t lfh_offset = apkenv_le32(p + 42);
+			if (pread(fd, lfh, LFH_LEN, lfh_offset) != LFH_LEN || apkenv_le32(lfh) != 0x04034b50)
+				break;
+			*method = apkenv_le16(p + 10);
+			*offset = lfh_offset + LFH_LEN + apkenv_le16(lfh + 26) + apkenv_le16(lfh + 28);
+			*size = apkenv_le32(p + 24);
+			ret = (*offset + *size <= st.st_size) ? 0 : -1;
+			break;
+		}
+		p = next;
+	}
+out:
+	free(cd);
+	free(tail);
+	return ret;
+}
+
+/* bionic's open_library_in_zipfile(): "<zip file>!/<entry>" is loaded from the zip file if the entry is stored
+ * (not compressed) at a page-aligned offset, as the extractNativeLibs="false" packaging guarantees */
+static int apkenv_open_library_in_zipfile(const char *path, off_t *file_offset, off_t *file_size)
+{
+	const char *separator = strstr(path, ZIP_FILE_SEPARATOR);
+	char buf[512];
+	uint32_t method;
+	off_t offset, size;
+	int fd;
+
+	if (!separator)
+		return -1;
+	if (apkenv_strlcpy(buf, path, sizeof(buf)) >= sizeof(buf)) {
+		WARN("ignoring very long library path: %s\n", path);
+		return -1;
+	}
+	buf[separator - path] = '\0';
+
+	const char *zip_path = buf;
+	const char *file_path = &buf[separator - path + 2];
+	if ((fd = open(zip_path, O_RDONLY | O_CLOEXEC)) < 0)
+		return -1;
+	if (apkenv_zip_find_entry(fd, file_path, &method, &offset, &size) != 0) {
+		close(fd);
+		return -1;
+	}
+	/* kCompressStored */
+	if (method != 0 || (offset % PAGE_SIZE) != 0) {
+		TRACE("[ %5d '%s' is not stored page-aligned in the zip file (method %u, offset 0x%lx) ]\n",
+		      apkenv_pid, path, method, (long)offset);
+		close(fd);
+		return -1;
+	}
+	*file_offset = offset;
+	*file_size = size;
+	return fd;
+}
+
+/* bionic's open_library_at_path(): a path with "!/" names a library in a zip file, else a file */
+static int apkenv_open_library_at_path(const char *path, off_t *file_offset, off_t *file_size)
+{
+	struct stat filestat;
+	int fd = -1;
+
+	TRACE("[ %5d apkenv_open_library_at_path called with %s ]\n", apkenv_pid, path);
+
+	if (strstr(path, ZIP_FILE_SEPARATOR))
+		fd = apkenv_open_library_in_zipfile(path, file_offset, file_size);
+
+	if (fd < 0 && (stat(path, &filestat) >= 0) && S_ISREG(filestat.st_mode)) {
+		if ((fd = open(path, O_RDONLY)) >= 0) {
+			*file_offset = 0;
+			*file_size = filestat.st_size;
+		}
+	}
+
+	return fd;
+}
+
+/* realpath() of a directory; of one in a zip file ("<zip file>!/lib/x86_64") that of the zip file, as bionic's
+ * realpath of a library in a zip file is the zip file's followed by the "!/" part */
+static char *apkenv_realpath_dir(const char *dir)
+{
+	const char *separator = strstr(dir, ZIP_FILE_SEPARATOR);
+	if (!separator)
+		return realpath(dir, NULL);
+
+	char *zip_path = strndup(dir, separator - dir);
+	char *zip_realpath = zip_path ? realpath(zip_path, NULL) : NULL;
+	free(zip_path);
+	if (!zip_realpath)
+		return NULL;
+	char *ret = malloc(strlen(zip_realpath) + strlen(separator) + 1);
+	if (ret) {
+		strcpy(ret, zip_realpath);
+		strcat(ret, separator);
+	}
+	free(zip_realpath);
+	return ret;
+}
+
+static int apkenv_open_library(const char *name, char *fullpath, off_t *file_offset, off_t *file_size)
 {
 	int fd;
 	char buf[512];
@@ -878,7 +1021,7 @@ static int apkenv_open_library(const char *name, char *fullpath)
 	strcpy(fullpath, name);
 
 	tmp_name = strdup(name);
-	path_normalized_name = realpath(dirname(tmp_name), NULL);
+	path_normalized_name = apkenv_realpath_dir(dirname(tmp_name));
 	free(tmp_name);
 
 	for (path = apkenv_ldpaths; *path; path++) {
@@ -895,14 +1038,14 @@ static int apkenv_open_library(const char *name, char *fullpath)
 				free(resolved_prefix);
 			}
 		} else {
-			ldpath_normalized = realpath(*path, NULL);
+			ldpath_normalized = apkenv_realpath_dir(*path);
 		}
 		if (!ldpath_normalized)
 			ldpath_normalized = strdup(*path);
 		if (path_normalized_name && ldpath_normalized) {
 			TRACE("[ %5d comparing '%s' against '%s' to see if the libary is in BIONIC_LD_LIBRARY_PATH ]\n", apkenv_pid, path_normalized_name, ldpath_normalized);
 			if (!fnmatch(ldpath_normalized, path_normalized_name, 0)) {
-				if ((fd = apkenv__open_lib(name)) >= 0) {
+				if ((fd = apkenv_open_library_at_path(name, file_offset, file_size)) >= 0) {
 					free(ldpath_normalized);
 					free(path_normalized_name);
 					return fd;
@@ -918,7 +1061,7 @@ static int apkenv_open_library(const char *name, char *fullpath)
 			WARN("Ignoring very long library path: %s/%s\n", *path, name);
 			continue;
 		}
-		if ((fd = apkenv__open_lib(buf)) >= 0) {
+		if ((fd = apkenv_open_library_at_path(buf, file_offset, file_size)) >= 0) {
 			strcpy(fullpath, buf);
 			if (path_normalized_name)
 				free(path_normalized_name);
@@ -934,7 +1077,7 @@ static int apkenv_open_library(const char *name, char *fullpath)
 			WARN("Ignoring very long library path: %s/%s\n", *path, name);
 			continue;
 		}
-		if ((fd = apkenv__open_lib(buf)) >= 0) {
+		if ((fd = apkenv_open_library_at_path(buf, file_offset, file_size)) >= 0) {
 			strcpy(fullpath, buf);
 			return fd;
 		}
@@ -951,18 +1094,11 @@ typedef struct {
 /* Returns the requested base address if the library is prelinked,
  * and 0 otherwise.  */
 static unsigned long
-apkenv_is_prelinked(int fd, const char *name)
+apkenv_is_prelinked(int fd, const char *name, off_t file_end)
 {
-	off_t sz;
 	prelink_info_t info;
 
-	sz = lseek(fd, -sizeof(prelink_info_t), SEEK_END);
-	if (sz < 0) {
-		DL_ERR("lseek() failed!");
-		return 0;
-	}
-
-	if (read(fd, &info, sizeof(info)) != sizeof(info)) {
+	if (file_end < (off_t)sizeof(info) || pread(fd, &info, sizeof(info), file_end - sizeof(info)) != sizeof(info)) {
 		WARN("Could not read prelink_info_t structure for `%s`\n", name);
 		return 0;
 	}
@@ -1127,7 +1263,7 @@ static bool apkenv_compat_rx_rw_boundary(const ElfW(Phdr) *phdr_table, int phnum
  *         This indicates a pre-linked library.
  */
 static intptr_t
-apkenv_get_lib_extents(int fd, const char *name, void *__hdr, size_t *total_sz)
+apkenv_get_lib_extents(int fd, const char *name, void *__hdr, off_t file_end, size_t *total_sz)
 {
 	intptr_t req_base;
 	intptr_t min_vaddr = 0xffffffff;
@@ -1143,7 +1279,7 @@ apkenv_get_lib_extents(int fd, const char *name, void *__hdr, size_t *total_sz)
 		return (intptr_t)-1;
 	}
 
-	req_base = (intptr_t)apkenv_is_prelinked(fd, name);
+	req_base = (intptr_t)apkenv_is_prelinked(fd, name, file_end);
 	if (req_base == (intptr_t)-1)
 		return -1;
 	else if (req_base != 0) {
@@ -1270,7 +1406,7 @@ err:
  *     0 on success, -1 on failure.
  */
 static int
-apkenv_load_segments(int fd, void *header, soinfo *si)
+apkenv_load_segments(int fd, off_t file_offset, void *header, soinfo *si)
 {
 	ElfW(Ehdr) *ehdr = (ElfW(Ehdr) *)header;
 	ElfW(Phdr) *phdr = (ElfW(Phdr) *)((unsigned char *)header + ehdr->e_phoff);
@@ -1316,7 +1452,7 @@ apkenv_load_segments(int fd, void *header, soinfo *si)
 			ElfW(Addr) offset = phdr->p_offset & ~(ElfW(Addr))(COMPAT_PAGE_SIZE - 1);
 			len = phdr->p_offset + phdr->p_filesz - offset;
 			tmp = base + (phdr->p_vaddr & ~(ElfW(Addr))(COMPAT_PAGE_SIZE - 1));
-			if (len != 0 && pread(fd, (void *)tmp, len, offset) != (ssize_t)len) {
+			if (len != 0 && pread(fd, (void *)tmp, len, file_offset + offset) != (ssize_t)len) {
 				DL_ERR("%5d Compat loading: \"%s\" failed to read LOAD segment %d: %s",
 				       apkenv_pid, si->name, cnt, strerror(errno));
 				goto fail;
@@ -1339,7 +1475,7 @@ apkenv_load_segments(int fd, void *header, soinfo *si)
 			if (len != 0) {
 				pbase = mmap((void *)tmp, len, PFLAGS_TO_PROT(phdr->p_flags),
 					     MAP_PRIVATE | MAP_FIXED, fd,
-					     phdr->p_offset & (~PAGE_MASK));
+					     file_offset + (phdr->p_offset & (~PAGE_MASK)));
 				if (pbase == MAP_FAILED) {
 					DL_ERR("%d failed to map segment from '%s' @ 0x%016lx (0x%016lx). "
 					       "p_vaddr=0x%016lx p_offset=0x%016lx",
@@ -1536,7 +1672,9 @@ static soinfo *
 apkenv_load_library(const char *name, const bool try_glibc, int glibc_flag, void **_glibc_handle)
 {
 	char fullpath[512];
-	int fd = apkenv_open_library(name, fullpath);
+	/* a library in a zip file is the part of the file at file_offset (page-aligned) */
+	off_t file_offset = 0, file_size = 0;
+	int fd = apkenv_open_library(name, fullpath, &file_offset, &file_size);
 	int cnt;
 	size_t ext_sz;
 	size_t req_base;
@@ -1565,11 +1703,7 @@ apkenv_load_library(const char *name, const bool try_glibc, int glibc_flag, void
 		return NULL;
 	}
 
-	off_t end;
-	if ((end = lseek(fd, 0, SEEK_END)) < 0) {
-		DL_ERR("lseek() failed!");
-		goto fail;
-	}
+	off_t end = file_size;
 
 	uint8_t *bytes;
 	if (!(bytes = calloc(1, end))) {
@@ -1579,19 +1713,14 @@ apkenv_load_library(const char *name, const bool try_glibc, int glibc_flag, void
 
 	/* We have to read the ELF header to figure out what to do with this image
 	 */
-	if (lseek(fd, 0, SEEK_SET) < 0) {
-		DL_ERR("lseek() failed!");
-		goto fail;
-	}
-
-	if ((cnt = read(fd, bytes, end)) < 0) {
+	if ((cnt = pread(fd, bytes, end, file_offset)) < 0) {
 		DL_ERR("read() failed!");
 		goto fail;
 	}
 
 	/* Parse the ELF header and get the size of the memory footprint for
 	 * the library */
-	req_base = apkenv_get_lib_extents(fd, name, bytes, &ext_sz);
+	req_base = apkenv_get_lib_extents(fd, name, bytes, file_offset + file_size, &ext_sz);
 	if (req_base == (intptr_t)-1)
 		goto fail;
 
@@ -1643,7 +1772,7 @@ apkenv_load_library(const char *name, const bool try_glibc, int glibc_flag, void
 	      apkenv_pid, name, (void *)si->base, ext_sz);
 
 	/* Now actually load the library's segments into right places in memory */
-	if (apkenv_load_segments(fd, bytes, si) < 0) {
+	if (apkenv_load_segments(fd, file_offset, bytes, si) < 0) {
 		goto fail;
 	}
 
