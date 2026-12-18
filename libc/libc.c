@@ -19,6 +19,7 @@
 
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/user.h> // PAGE_SIZE, PAGE_SHIFT
 
@@ -422,6 +423,19 @@ int bionic_clock_gettime(clockid_t clockid, struct bionic_timespec *bionic_tp)
 	return ret;
 }
 #endif
+
+/* bionic's time() and gettimeofday() are functions of libc.so that call the vDSO (libc/bionic/vdso.cpp). glibc's are
+ * IFUNCs that resolve to the vDSO itself on x86_64, so dlsym() answered with an address in [vdso], outside every
+ * library. Code that checks where its imports live (the NetEase protection libnesec) rejects such an address. */
+time_t bionic_time(time_t *t)
+{
+	return time(t);
+}
+
+int bionic_gettimeofday(struct timeval *tv, void *tz)
+{
+	return gettimeofday(tv, tz);
+}
 
 /* position of ai_canonname and ai_addr are swapped between bionic and glibc/musl */
 struct bionic_addrinfo {
