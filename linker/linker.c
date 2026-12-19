@@ -1886,6 +1886,15 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
 static void apkenv_call_destructors(soinfo *si);
 unsigned int apkenv_unload_library(soinfo *si)
 {
+	/* libdl's soinfo is static: no mapping, no dynamic section. Like bionic's (get_libdl_info(), its own load group),
+	 * it is never unloaded, neither by dlclose() of its handle nor as DT_NEEDED of an unloaded library (which also
+	 * gets it for a library that was not found, see apkenv_link_image()). */
+	if (si == &apkenv_libdl_info) {
+		if (si->refcount > 1)
+			si->refcount--;
+		return si->refcount;
+	}
+
 	if (si->refcount == 1) {
 		TRACE("%5d unloading '%s'\n", apkenv_pid, si->name);
 		apkenv_call_destructors(si);
