@@ -15,8 +15,10 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <EGL/egl.h>
 #include <dlfcn.h>
 #include <gelf.h>
+#include <link.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -205,6 +207,22 @@ enum {
 
 #define MIN(a, b) (((a) < (b)) ? (a) : (b))
 
+/* Android's libGLESv1_CM, libGLESv2 and libGLESv3 export the GL ES extension functions as well (glMapBufferOES & co.),
+ * libglvnd's libraries only the core ones; the others come from eglGetProcAddress, as for a relocation (linker.c). */
+static void *gles_extension_dlsym(void *handle, const char *symbol)
+{
+	struct link_map *map;
+	const char *base;
+
+	if (strncmp(symbol, "gl", 2) || dlinfo(handle, RTLD_DI_LINKMAP, &map) || !map->l_name)
+		return NULL;
+	base = strrchr(map->l_name, '/');
+	base = base ? base + 1 : map->l_name;
+	if (strncmp(base, "libGLESv", 8))
+		return NULL;
+	return eglGetProcAddress(symbol);
+}
+
 /* caller: the code that asked, for RTLD_NEXT (bionic: the libraries loaded after the caller's) */
 static void *dlsym_for_caller(void *handle, const char *symbol, const void *caller)
 {
@@ -237,6 +255,10 @@ static void *dlsym_for_caller(void *handle, const char *symbol, const void *call
 		} else if ((sym = dlsym(handle, symbol))) {
 			pthread_mutex_unlock(&apkenv_dl_lock);
 			verbose("system dlopen handle: found system version");
+			return wrapper_create(symbol, sym);
+		} else if ((sym = gles_extension_dlsym(handle, symbol))) {
+			pthread_mutex_unlock(&apkenv_dl_lock);
+			verbose("system dlopen handle: found GL ES extension");
 			return wrapper_create(symbol, sym);
 		}
 
