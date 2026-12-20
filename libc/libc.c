@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <math.h>
 #include <netdb.h> // h_errno
+#include <resolv.h> // res_init
 #include <setjmp.h>
 #include <signal.h>
 #include <stddef.h>
@@ -488,6 +489,13 @@ int bionic_android_getaddrinfofornetcontext(const char *hostname, const char *se
 {
 	(void)netcontext;
 	return bionic_getaddrinfo(hostname, servname, hints, res);
+}
+
+/* bionic exports res_init() (libc.so, LIBC) and no __res_init()/res_ninit(); it re-reads the resolver
+ * configuration of the process, which is what the host's res_init() does */
+int bionic_res_init(void)
+{
+	return res_init();
 }
 
 void bionic_freeaddrinfo(struct bionic_addrinfo *ai)
